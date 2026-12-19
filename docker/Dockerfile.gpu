@@ -1,0 +1,50 @@
+# contlogic-gpu: a self-contained image for the Table-5 runs on a CUDA 12.x GPU server (2x RTX 4090, driver 575.64,
+# CUDA <= 12.9). It needs no other local image: python:3.10-slim + torch 2.14.1 built for CUDA 12.6 (the torch wheel
+# brings its own CUDA runtime; the host needs only the NVIDIA driver and the NVIDIA container toolkit) + the same
+# simulator stack as contlogic-full (Dockerfile.full): DSRL git 71064f2, Bullet-Safety-Gym 1.4.0, Safety-Gymnasium 0.4.0
+# with MuJoCo 2.3.0, and DSRL's MetaDrive fork pinned and patched exactly as in Dockerfile.full. Versions are those of
+# contlogic-full (pip freeze, 19 Dec 2026). OSRL is not installed: contlogic does not use it.
+#
+# Build, from the repository root (nothing is copied in):
+#   docker build -f docker/Dockerfile.gpu -t contlogic-gpu:latest docker
+# The build fails unless torch reports CUDA 12.x. On a machine without a GPU everything still runs on the CPU.
+# CUDA wheels: cu126 is the newest index with torch 2.14.1 at or below the server's CUDA 12.9 (cu129 stops at 2.13.0,
+# cu128 at 2.11.0); cu13x wheels need driver >= 580 and do not run on the server.
+FROM python:3.10-slim
+
+RUN apt-get update && apt-get install -y --no-install-recommends build-essential git libgl1 swig zlib1g-dev && \
+    rm -rf /var/lib/apt/lists/*
+
+ARG TORCH_INDEX=https://download.pytorch.org/whl/cu126
+ARG TORCH_VERSION=2.14.1
+# torch only from $TORCH_INDEX (with PyPI as an extra index pip may take a wheel for a newer CUDA than the driver's)
+RUN pip install --no-cache-dir --upgrade pip && \
+    pip install --no-cache-dir "torch==${TORCH_VERSION}" --index-url "$TORCH_INDEX" && \
+    python -c "import torch, sys; v = torch.version.cuda; print('torch', torch.__version__, 'CUDA', v); sys.exit(0 if v and v.startswith('12.') else 1)"
+
+RUN pip install --no-cache-dir "numpy==1.26.4" "gymnasium==0.28.1" "gym==0.26.2" "bullet-safety-gym==1.4.0" \
+        "pybullet==3.2.7" "safety-gymnasium==0.4.0" "mujoco==2.3.0" "h5py==3.16.0" "matplotlib==3.10.9" \
+        "scipy==1.15.3" "tqdm==4.70.1" "pillow==12.3.0" "protobuf==7.37.0" \
+        "dsrl @ git+https://github.com/liuzuxin/DSRL@71064f21976f59c8f7139d00f1294963a1558369" && \
+    python -c "import torch, sys; sys.exit(0 if torch.version.cuda.startswith('12.') else 1)"
+
+# MetaDrive: DSRL's fork, as in Dockerfile.full (see its comments): pinned commit, installed --no-deps with its
+# requirements listed here, and the one patch (Waymo protobuf import raising TypeError under protobuf >= 4). The grep
+# fails the build if the patch did not apply.
+ARG METADRIVE_REPO=https://github.com/HenryLHH/metadrive_clean.git
+ARG METADRIVE_COMMIT=ebcb48c44a74466d10cd01217f8b64b7763ff6c1
+RUN pip install --no-cache-dir "numpy==1.26.4" \
+        "panda3d==1.10.10" "panda3d-gltf==0.13" "panda3d-simplepbr==0.10" \
+        "pandas==2.1.4" "seaborn==0.13.2" "opencv-python-headless==4.8.1.78" "lxml==4.9.4" && \
+    git clone "$METADRIVE_REPO" /opt/metadrive_clean && \
+    git -C /opt/metadrive_clean checkout "$METADRIVE_COMMIT" && \
+    sed -i '/from metadrive.utils.waymo_utils.protos import scenario_pb2/{n;s/except ImportError:/except (ImportError, TypeError):/}' \
+        /opt/metadrive_clean/metadrive/utils/waymo_utils/waymo_utils.py && \
+    grep -q "except (ImportError, TypeError):" /opt/metadrive_clean/metadrive/utils/waymo_utils/waymo_utils.py && \
+    pip install --no-cache-dir --no-deps -e /opt/metadrive_clean && \
+    python -c "import numpy, torch, gym, gymnasium, metadrive, panda3d, safety_gymnasium, bullet_safety_gym, google.protobuf as pb; print('numpy', numpy.__version__, 'torch', torch.__version__, torch.version.cuda, 'gym', gym.__version__, 'gymnasium', gymnasium.__version__, 'panda3d', panda3d.__version__, 'protobuf', pb.__version__)"
+
+# DSRL reads the datasets from $DSRL_DATASET_DIR (mount the host folder there, read-only); WANDB off; HOME is set at
+# run time (--user with -e HOME=/tmp) so that matplotlib, torch and panda3d can write their caches.
+ENV DSRL_DATASET_DIR=/data/dsrl WANDB_MODE=disabled
+WORKDIR /w

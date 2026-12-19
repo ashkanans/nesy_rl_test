@@ -97,3 +97,18 @@ paper/*.toc
 
 # ltlgrid sweep outputs from the server
 ltlgrid_out/
+
+# Non-code files of the contlogic / Table-5 work: data, generated kernels, results, reports
+data/
+contlogic_kaggle/contlogic-*/
+contlogic_kaggle/RESULTS.md
+table5/evidence/
+lit_review/
+docs/ltlgrid_presentation*.html
+docs/ltlgrid_study_guide.html
+docs/ltlgrid_teach_gradient.html
+docs/ltlgrid_report.md
+docs/ltlgrid_report_figures/
+full_results.zip
+table.txt
+table_before_ll.txt
