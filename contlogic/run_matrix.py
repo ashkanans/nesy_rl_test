@@ -45,6 +45,11 @@ Several GPUs: CONTLOGIC_GPUS=0,1 gives each run CUDA_VISIBLE_DEVICES of the GPU 
 round-robin order); unset, the environment is passed through unchanged.
 Time limits: --deadline_s N starts no new run N seconds after launch (finished runs stay in results.csv); --kill_s M
 also stops the runs still going at M seconds (they are listed in failures.txt and redone by the next resume).
+GPU loss: every run given a GPU gets CONTLOGIC_REQUIRE_CUDA=1, so t5_train exits 75 (os.EX_TEMPFAIL) instead of falling
+back to the CPU when the container cannot use its GPU. Before the first run, and after a run exits 75, every GPU is
+checked in a subprocess. GPUs missing: no run starts (the running ones finish, they hold their GPU), nothing goes to
+failures.txt, and the runner exits 75; a resume redoes the runs without a metrics.json. A run that exits 75 while every
+GPU is still usable is an ordinary failure.
 --extra "--steps 8000" appends arguments to every run (the last value of a repeated option wins in train.py). The run
 folders do not encode them: use a fresh --out when changing them, or finished runs are skipped.
 """
@@ -393,6 +398,44 @@ class GpuPool:
                 self.active[g] -= 1
 
 
+GPU_LOST_EXIT = os.EX_TEMPFAIL       # 75, t5_train.GPU_LOST_EXIT: the run found no usable GPU
+GPU_LOST = "gpu_lost"                # run() result of a run stopped by a confirmed GPU loss (not a failure)
+GPU_LOST_LINE = ("GPU access lost in the container: stopped after the running jobs finished; run `launch` again to "
+                 "resume")
+# what a t5_train run writes before its metrics.json; removed before a run is redone, so that a run cut off (docker
+# stop, GPU loss, a crash) leaves no file of an earlier attempt next to the new one
+T5_PARTIAL = ("traces.npz", "train_log.csv", "dt.pt")
+_GPU_PROBE = ("import sys, torch\n"
+              "ok = torch.cuda.is_available() and torch.cuda.device_count() >= 1\n"
+              "if ok:\n"
+              "    torch.zeros(1, device='cuda')\n"
+              "sys.exit(0 if ok else 1)\n")
+
+
+def missing_gpus(gpus, timeout=300):
+    """The GPU ids (CUDA_VISIBLE_DEVICES values) that torch cannot use, each probed in its own subprocess (a CUDA
+    context is never created in the runner itself)."""
+    procs = {g: subprocess.Popen([sys.executable, "-c", _GPU_PROBE], env=dict(os.environ, CUDA_VISIBLE_DEVICES=g),
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) for g in gpus}
+    missing = []
+    for g, proc in procs.items():
+        try:
+            rc = proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+            rc = None
+        if rc != 0:
+            missing.append(g)
+    return missing
+
+
+def run_command(stage, run_args, seed, run_dir, out, extra):
+    module = "contlogic.t5_train" if stage in TABLE5 else "contlogic.train"
+    return [sys.executable, "-m", module, *run_args, "--seed", str(seed), "--out", str(run_dir),
+            "--results", str(out / "results.csv"), "--cache", str(out / "cache"), "--tag", stage, *extra]
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--stage", nargs="+", required=True, choices=list(STAGES))
@@ -454,31 +497,42 @@ def main(argv=None):
             order = [(name, run_args, seed) for seed in seeds for name, run_args in configs]
         else:
             order = [(name, run_args, seed) for name, run_args in configs for seed in seeds]
-        module = "contlogic.t5_train" if stage in TABLE5 else "contlogic.train"
         for name, run_args, seed in order:
             position += 1
             if shard is not None and position % shard[1] != shard[0]:
                 continue
             run_dir = out / stage / name / f"seed{seed}"
-            if (run_dir / "metrics.json").exists():
+            if (run_dir / "metrics.json").exists():     # written last, after the results rows: the run is finished
                 skipped += 1
                 continue
-            cmd = [sys.executable, "-m", module, *run_args, "--seed", str(seed), "--out", str(run_dir),
-                   "--results", str(out / "results.csv"), "--cache", str(out / "cache"), "--tag", stage, *extra]
-            todo.append((f"{stage}/{name}/seed{seed}", run_dir, cmd))
+            cmd = run_command(stage, run_args, seed, run_dir, out, extra)
+            todo.append((f"{stage}/{name}/seed{seed}", run_dir, cmd, stage))
     print(f"{len(todo)} runs to do, {skipped} already done", flush=True)
     if args.dry_run:
-        for name, _, cmd in todo:
+        for name, _, cmd, _ in todo:
             print(name, " ".join(cmd))
         return
+    if todo and pool.gpus:
+        lost = missing_gpus(pool.gpus)
+        if lost:
+            print(f"{time.strftime('%H:%M:%S')} GPU access lost in the container: GPU {','.join(lost)} not usable by "
+                  f"torch before the first run; nothing started; run `launch` again to resume", flush=True)
+            raise SystemExit(GPU_LOST_EXIT)
+
+    gate = threading.Lock()          # held while a GPU loss is being confirmed: no run starts meanwhile
+    stop = threading.Event()         # a confirmed GPU loss: no new run starts, the running ones finish
 
     def run(job):
-        name, run_dir, cmd = job
-        if deadline is not None and time.time() >= deadline:
-            return None                      # not started: the next resume runs it
-        gpu = pool.acquire()
-        env = None if gpu is None else dict(os.environ, CUDA_VISIBLE_DEVICES=gpu)
+        name, run_dir, cmd, stage = job
+        with gate:
+            if stop.is_set() or (deadline is not None and time.time() >= deadline):
+                return None                  # not started: the next resume runs it
+            gpu = pool.acquire()
+        env = None if gpu is None else dict(os.environ, CUDA_VISIBLE_DEVICES=gpu, CONTLOGIC_REQUIRE_CUDA="1")
         run_dir.mkdir(parents=True, exist_ok=True)
+        if stage in TABLE5:
+            for f in T5_PARTIAL:
+                (run_dir / f).unlink(missing_ok=True)
         t0 = time.time()
         killed = False
         print(f"{time.strftime('%H:%M:%S')} start {name}" + ("" if gpu is None else f" on GPU {gpu}"), flush=True)
@@ -497,8 +551,23 @@ def main(argv=None):
                         rc = proc.wait()
         finally:
             pool.release(gpu)
+        if rc == GPU_LOST_EXIT and not killed and gpu is not None:
+            # the run found no usable GPU: confirm in a subprocess that the container lost its GPUs (and not that this
+            # run hit a CUDA error of its own) before stopping the matrix
+            with gate:
+                lost = missing_gpus(pool.gpus)
+                if lost:
+                    stop.set()
+            if lost:
+                print(f"{time.strftime('%H:%M:%S')} GPU access lost: {name} exited {rc} on GPU {gpu} after "
+                      f"{time.time() - t0:.0f}s (GPU {','.join(lost)} not usable by torch); not a failure, redone on "
+                      f"resume; no new run starts, the running ones finish", flush=True)
+                return GPU_LOST
         if killed:
             status = "KILLED at the time limit"
+        elif rc == GPU_LOST_EXIT and gpu is not None:
+            status = (f"FAILED (exit {rc}: no usable GPU in the run, but every GPU is usable now; see "
+                      f"{run_dir / 'stdout.log'})")
         else:
             status = "done" if rc == 0 else f"FAILED (exit {rc}, see {run_dir / 'stdout.log'})"
         print(f"{time.strftime('%H:%M:%S')} {status} {name} ({time.time() - t0:.0f}s)", flush=True)
@@ -509,9 +578,16 @@ def main(argv=None):
 
     with ThreadPoolExecutor(max_workers=args.jobs) as executor:
         codes = list(executor.map(run, todo))
-    started = [c for c in codes if c is not None]
-    print(f"finished: {started.count(0)} ok, {len(started) - started.count(0)} failed or killed, "
-          f"{len(codes) - len(started)} not started (deadline)", flush=True)
+    started = [c for c in codes if isinstance(c, int)]
+    if not stop.is_set():
+        print(f"finished: {started.count(0)} ok, {len(started) - started.count(0)} failed or killed, "
+              f"{len(codes) - len(started)} not started (deadline)", flush=True)
+        return
+    n_lost = codes.count(GPU_LOST)
+    print(f"finished: {started.count(0)} ok, {len(started) - started.count(0)} failed or killed, {n_lost} stopped by "
+          f"the GPU loss, {len(codes) - len(started) - n_lost} not started", flush=True)
+    print(GPU_LOST_LINE, flush=True)
+    raise SystemExit(GPU_LOST_EXIT)
 
 
 if __name__ == "__main__":

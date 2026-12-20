@@ -370,7 +370,7 @@ cd ~/ashkan/nesy_rl_test
 #    (or, run by you on the laptop:  rsync -a ~/Edu/nesy_rl_test/data/dsrl/Safety*{Circle,Run}-v0-*.hdf5 <server>:~/dsrl_data/
 #     then on the server:  ./contlogic/run_table5_server.sh verify)
 
-# 4. preflight (~10 min): nvidia-smi in the container, torch on GPU 0 and 1, selftest (54 checks), a 300-step
+# 4. preflight (~10 min): nvidia-smi in the container, torch on GPU 0 and 1, selftest (58 checks), a 300-step
 #    DT+Oracle+LL run per GPU with Bullet evaluation, and a bench under the planned load (3 runs on GPU 0, 4 on GPU 1)
 #    that prints s/step, peak GPU memory per run and the matrix estimate
 ./contlogic/run_table5_server.sh preflight
@@ -383,6 +383,7 @@ tail -f ~/table5_runs/matrix.log
 # 6. stop and resume (finished runs are kept; runs cut off are redone from the start)
 ./contlogic/run_table5_server.sh stop
 JOBS_PER_GPU=0:3,1:4 ./contlogic/run_table5_server.sh launch
+#    after a GPU loss the matrix stops by itself; launch resumes it (or the optional watchdog: see "GPU loss" below)
 
 # 7. results: tables at the alpha you fix, plots of every alpha, then a tarball to bring back
 ALPHA=<fixed alpha> ./contlogic/run_table5_server.sh tables pack    # -> ~/table5_runs/table5_results.tar.gz
@@ -395,6 +396,82 @@ ALPHA=<fixed alpha> ./contlogic/run_table5_server.sh tables pack    # -> ~/table
   `STAGE=table5_sg_goal` (… `table5_metadrive`, `table5_all`). Their GPU runs are untested. MetaDrive needs about 8 GB
   of RAM per run to load the Car level-2 sets.
 - **Bring the tarball back yourself** (scp or rsync from the server). I do not ssh.
+
+## GPU loss: the run stops, `launch` resumes
+
+- **What happened (2026-12-20, between 06:02 and 06:07).** The container lost access to both GPUs. The likely cause is
+  a host `systemctl daemon-reload`, for example from unattended upgrades: a known nvidia-container-toolkit issue. Runs
+  already on a GPU kept it and finished. Every run started later fell back to the CPU (`--device auto`) without an
+  error: seven of them sat at step 500–1,500 of 18,000 for over 2 hours.
+- **What happens now.**
+  - Every run that `run_matrix` puts on a GPU gets `CONTLOGIC_REQUIRE_CUDA=1`, so `t5_train` never falls back to the
+    CPU. With no usable GPU at the start it prints `GPU not available in this container …` and exits 75
+    (`EX_TEMPFAIL`), within seconds and before it loads data. A CUDA, driver or NVML RuntimeError later in the run also
+    exits 75. Out-of-memory errors and device-side asserts stay ordinary failures.
+  - `run_matrix` checks every GPU with torch in a subprocess, before the first run and after any run exits 75. If the
+    GPUs are gone:
+    - no new run starts;
+    - the running ones finish, since they keep their GPU;
+    - nothing goes to `failures.txt`;
+    - it exits 75. Its last log line is: ``GPU access lost in the container: stopped after the running jobs finished;
+      run `launch` again to resume``.
+  - A run that exits 75 while every GPU still works counts as an ordinary failure, and the matrix goes on.
+  - There is no extra check before each launch. The run's own start check already is that check, at the moment it
+    matters, and costs a free slot about 3 s. A check just before the launch could pass a second before the GPU goes.
+  - `status` runs `nvidia-smi -L` inside the running container; after the loss it fails there ("Failed to initialize
+    NVML: Unknown Error"). It then prints `!!! WARNING: container lost GPU access: it will stop after the running jobs
+    finish; then run launch`. Once the container has exited, `status` reads the last line of `matrix.log` and says
+    that it stopped because of the GPU loss.
+- **Resume:** `./contlogic/run_table5_server.sh launch`. A new container gets its GPUs back.
+  - A run counts as finished only once its `metrics.json` is written, after its results rows. Runs stopped by the
+    loss, or cut by `stop`, are redone from the start.
+  - There is no mid-run checkpoint, and none is needed here: the runs in flight keep their GPU and finish.
+  - Before a run is redone, `run_matrix` deletes the `traces.npz`, `train_log.csv` and `dt.pt` of its earlier
+    attempt.
+  - `t5_tables` keeps one row per (run_dir, formula), the last one. It drops the rows of a run whose folder has no
+    `metrics.json`, also in a results tarball moved off the server.
+- **Watchdog (optional).** Add this to `crontab -e`, as the user who runs `launch`:
+
+  ```
+  */15 * * * * cd ~/ashkan/nesy_rl_test && ./contlogic/run_table5_server.sh watchdog >> ~/table5_runs/watchdog.log 2>&1
+  ```
+
+  - It relaunches when the container is not running and the matrix did not end: after a GPU loss, a reboot or a
+    crash.
+  - It does nothing in three cases:
+    - after `stop`, which writes `~/table5_runs/STOPPED`; the next manual `launch` removes it;
+    - after a normal end, when the last log line is `finished: …`, since failures need your look;
+    - when every run is finished.
+  - It cannot start a second container or race a `stop`. `launch`, `stop` and `watchdog` take a lock (`flock` on
+    `~/table5_runs/.control.lock`), and Docker refuses a second container named `contlogic_t5`.
+  - Put the same variables in the cron line if you changed them from the defaults, e.g. `STAGE=… SEEDS=…
+    JOBS_PER_GPU=… ./contlogic/run_table5_server.sh watchdog`.
+  - If the GPUs stay unusable, each relaunch exits within seconds with "nothing started". This happens when
+    `nvidia-smi` also fails on the host.
+- **Host-side fix (optional; the admin's call).** NVIDIA documents the issue on the toolkit's troubleshooting page,
+  under "Containers losing access to GPUs with error: Failed to initialize NVML: Unknown Error"
+  (https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/troubleshooting.html; checked
+  2026-12-20). It lists three workarounds:
+  - Docker's cgroupfs driver: `"exec-opts": ["native.cgroupdriver=cgroupfs"]` in `/etc/docker/daemon.json`, then
+    `systemctl restart docker`, which restarts every container on the host. This stops the loss on
+    `daemon-reload`; an explicit container update still causes it.
+  - Passing the GPU and control device nodes explicitly with `--device`.
+  - Injecting the GPUs through CDI.
+
+  NVIDIA's notice (https://github.com/NVIDIA/nvidia-container-toolkit/discussions/1133) also gives `sudo nvidia-ctk
+  system create-dev-char-symlinks --create-all`, at boot or as a udev rule. It is for runc versions that need the
+  `/dev/char` symlinks; the docs say newer runc versions and drivers do not.
+- **Checks (laptop, Docker, CPU).**
+  - The selftest passes: 58/58, the earlier 54 and 4 new ones.
+  - Each of the 15 deliberate breaks of the new code makes its test fail.
+  - The dry-run lists of all 26 stages are byte-identical to the committed code.
+  - A real `table5_smoke` matrix "on GPUs" ended this way: the runs exited 75, the check confirmed the loss, and it
+    stopped with exit 75 and no failures. The resume on the CPU then finished all 16 runs, and the tables kept all
+    32 rows.
+  - `launch`, `status`, `stop` and `watchdog` were exercised with a stand-in `docker` command. That covered: already
+    running, the warning when the container loses its GPUs, the relaunch after a loss and after a reboot, no relaunch
+    after `stop` or a normal end, and two launches at once starting one container.
+  - The shell script passes shellcheck.
 
 ## Git: what to stage (you review, then commit and push `monolith`)
 

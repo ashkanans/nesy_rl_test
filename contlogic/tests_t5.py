@@ -683,3 +683,231 @@ def test_t5_runner_stages_shards_and_gpu_caps():
     assert pool.acquire() == "1"
     plain = run_matrix.GpuPool("0,1")                       # without caps: the original alternation
     assert [plain.acquire() for _ in range(4)] == ["0", "1", "0", "1"]
+
+
+# ---------------------------------------------------------------------------------------------------- GPU loss
+def test_t5_require_cuda_exits_75():
+    """A run that must use CUDA (run_matrix's CONTLOGIC_REQUIRE_CUDA=1, or --device cuda) and finds no usable GPU
+    exits 75 within seconds with one clear line, before it loads data or makes its run folder. CUDA_VISIBLE_DEVICES=""
+    hides every GPU, so this also holds on a GPU machine (the server's preflight selftest)."""
+    import subprocess
+    import sys
+    import time
+    with tempfile.TemporaryDirectory() as tmp:
+        base = [sys.executable, "-m", "contlogic.t5_train", "--task", "BallCircle", "--method", "dt", "--steps", "2",
+                "--eval_episodes", "1", "--hidden", "16", "--layers", "1", "--results", f"{tmp}/results.csv"]
+        env = dict(os.environ, CUDA_VISIBLE_DEVICES="")
+        for extra, var in ((["--out", f"{tmp}/env"], "1"), (["--device", "cuda", "--out", f"{tmp}/flag"], "0")):
+            t0 = time.time()
+            p = subprocess.run(base + extra, env=dict(env, CONTLOGIC_REQUIRE_CUDA=var), capture_output=True, text=True,
+                               timeout=300)
+            assert p.returncode == 75, (extra, p.returncode, p.stdout[-1000:], p.stderr[-2000:])
+            assert p.stderr.strip().splitlines()[-1].startswith("GPU not available in this container"), p.stderr
+            assert time.time() - t0 < 60, time.time() - t0
+            assert not Path(extra[-1]).exists() and not Path(tmp, "results.csv").exists()
+
+
+def test_t5_device_auto_unchanged_and_cuda_errors():
+    """Without CONTLOGIC_REQUIRE_CUDA, --device auto is the old rule (CUDA if available, else the CPU) and --device cpu
+    never requires CUDA; with it, only auto (and cuda) do. A tiny run with the default device gives the same rows and
+    traces as --device cpu on a CPU machine. CUDA, driver and NVML RuntimeErrors of a run that requires CUDA become exit
+    75; out-of-memory, device-side asserts and other errors stay failures, and without the requirement nothing
+    changes."""
+    from contlogic import t5_train
+    saved = os.environ.pop("CONTLOGIC_REQUIRE_CUDA", None)
+    try:
+        assert [t5_train.cuda_required(d) for d in ("auto", "cpu", "cuda", "cuda:1")] == [False, False, True, True]
+        want = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        assert t5_train.resolve_device("auto") == want and t5_train.resolve_device("cpu") == torch.device("cpu")
+        os.environ["CONTLOGIC_REQUIRE_CUDA"] = "1"
+        assert [t5_train.cuda_required(d) for d in ("auto", "cpu", "cuda")] == [True, False, True]
+        assert t5_train.resolve_device("cpu") == torch.device("cpu")
+        os.environ["CONTLOGIC_REQUIRE_CUDA"] = "0"
+        assert not t5_train.cuda_required("auto")
+    finally:
+        os.environ.pop("CONTLOGIC_REQUIRE_CUDA", None)
+        if saved is not None:
+            os.environ["CONTLOGIC_REQUIRE_CUDA"] = saved
+    lost = [RuntimeError("CUDA error: unknown error"), torch.AcceleratorError("CUDA error: an illegal memory access"),
+            RuntimeError("NVML_SUCCESS == DriverAPI::get()->nvmlInit_v2_() INTERNAL ASSERT FAILED"),
+            RuntimeError("Found no NVIDIA driver on your system"), RuntimeError("CUDA driver initialization failed")]
+    kept = [torch.OutOfMemoryError("CUDA out of memory. Tried to allocate 2.00 GiB"),
+            RuntimeError("CUDA error: out of memory"), RuntimeError("CUDA error: device-side assert triggered"),
+            RuntimeError("mat1 and mat2 shapes cannot be multiplied (4x3 and 5x2)"), ValueError("CUDA error")]
+    assert all(t5_train.gpu_lost_error(e) for e in lost) and not any(t5_train.gpu_lost_error(e) for e in kept)
+    argv = ["--task", "BallCircle", "--method", "dt", "--out", "/nonexistent/never_written"]
+    real_main = t5_train.main
+    try:
+        for err, extra, code in ((RuntimeError("CUDA error: unknown error"), ["--device", "cuda"], 75),
+                                 (RuntimeError("CUDA error: unknown error"), [], None),       # auto, not required
+                                 (RuntimeError("CUDA error: out of memory"), ["--device", "cuda"], None)):
+            def boom(_argv, err=err):
+                raise err
+            t5_train.main = boom
+            try:
+                t5_train.cli(argv + extra)
+            except SystemExit as e:
+                assert e.code == code == 75, (err, extra, e.code)
+            except RuntimeError as e:
+                assert code is None and e is err, (err, extra)
+            else:
+                raise AssertionError("cli swallowed the error")
+    finally:
+        t5_train.main = real_main
+    if torch.cuda.is_available() or not _dsrl_task_available("BallCircle"):
+        print("  (tiny-run comparison skipped: a GPU or no BallCircle dataset)")
+        return
+    with tempfile.TemporaryDirectory() as tmp:
+        common = ["--task", "BallCircle", "--method", "dt", "--formulas", "BC1,BC9", "--steps", "6", "--log_every",
+                  "3", "--eval_episodes", "1", "--hidden", "16", "--layers", "1", "--K", "4", "--tag", "t"]
+        for dev, extra in (("auto", []), ("cpu", ["--device", "cpu"])):
+            t5_train.main(common + extra + ["--out", f"{tmp}/{dev}", "--results", f"{tmp}/{dev}.csv"])
+        rows = {}
+        for dev in ("auto", "cpu"):
+            with open(f"{tmp}/{dev}.csv") as f:
+                rows[dev] = [{k: v for k, v in r.items() if k not in ("runtime_s", "run_dir")}
+                             for r in csv.DictReader(f)]
+        assert rows["auto"] == rows["cpu"] and len(rows["cpu"]) == 2
+        a, c = np.load(f"{tmp}/auto/traces.npz"), np.load(f"{tmp}/cpu/traces.npz")
+        assert sorted(a.files) == sorted(c.files) and all(np.array_equal(a[k], c[k]) for k in a.files)
+
+
+_FAKE_CHILD = r'''
+import os, sys, time
+from pathlib import Path
+name, run_dir, ctl = sys.argv[1], Path(sys.argv[2]), Path(sys.argv[3])
+with open(ctl / "started.txt", "a") as f:
+    f.write(f"{name} {os.environ.get('CUDA_VISIBLE_DEVICES')} {os.environ.get('CONTLOGIC_REQUIRE_CUDA')} "
+            f"{int((run_dir / 'traces.npz').exists())}\n")
+if name == "b" and (ctl / "lose").exists():        # the container loses its GPUs: this run finds none
+    (ctl / "lose").unlink()
+    (ctl / "gpu_gone").touch()
+    sys.exit(75)
+if name == "b" and (ctl / "cuda_err").exists():    # exit 75, but the GPUs are still there
+    (ctl / "cuda_err").unlink()
+    sys.exit(75)
+if name == "a":
+    time.sleep(3)                                  # still running when b reports the loss
+with open(ctl / "results.csv", "a") as f:
+    f.write(name + "\n")
+(run_dir / "metrics.json").write_text("{}")         # last, as t5_train
+'''
+
+
+def test_t5_runner_gpu_loss_stops_and_resumes():
+    """run_matrix with fake runs (a: 3 s, b, c, d: instant) on --jobs_per_gpu 0:2. GPUs missing before the start:
+    exit 75, nothing started. b exits 75 and the GPUs are gone: c and d never start, a finishes, no failures.txt entry,
+    exit 75 with GPU_LOST_LINE last. Relaunched with the GPUs back: a is skipped, b (its stale traces.npz removed), c
+    and d run, every result row once. A 75 while the GPUs are still usable is an ordinary failure and the matrix goes
+    on. Runs get CUDA_VISIBLE_DEVICES and CONTLOGIC_REQUIRE_CUDA=1. The real probe reports a GPU id that does not
+    exist."""
+    import contextlib
+    import io
+    import sys
+
+    from contlogic import run_matrix
+    assert run_matrix.missing_gpus(["99"]) == ["99"]
+
+    def matrix(argv):
+        buf = io.StringIO()
+        code = 0
+        with contextlib.redirect_stdout(buf):
+            try:
+                run_matrix.main(argv)
+            except SystemExit as e:
+                code = e.code
+        return code, buf.getvalue().splitlines()
+
+    with tempfile.TemporaryDirectory() as tmp:
+        ctl, out = Path(tmp), Path(tmp, "runs")
+
+        def started():
+            p = ctl / "started.txt"
+            lines = [ln.split() for ln in p.read_text().splitlines()] if p.exists() else []
+            p.unlink(missing_ok=True)
+            return lines
+
+        saved = run_matrix.run_command, run_matrix.missing_gpus
+        run_matrix.STAGES["table5__gputest"] = lambda: [(n, [n]) for n in "abcd"]
+        run_matrix.TABLE5.add("table5__gputest")
+        run_matrix.run_command = lambda stage, run_args, seed, run_dir, out_, extra: [
+            sys.executable, "-c", _FAKE_CHILD, run_args[0], str(run_dir), str(ctl)]
+        probes = []
+        run_matrix.missing_gpus = lambda gpus, timeout=300: probes.append(1) or (
+            list(gpus) if (ctl / "gpu_gone").exists() else [])
+        argv = ["--stage", "table5__gputest", "--seeds", "0", "--jobs_per_gpu", "0:2"]
+        run_dir = {n: out / "table5__gputest" / n / "seed0" for n in "abcd"}
+        try:
+            (ctl / "gpu_gone").touch()
+            (ctl / "lose").touch()
+            code, log = matrix(argv + ["--out", str(out)])
+            assert code == 75 and not started(), (code, log)
+            assert "GPU access lost in the container" in log[-1] and "nothing started" in log[-1], log
+
+            (ctl / "gpu_gone").unlink()
+            code, log = matrix(argv + ["--out", str(out)])
+            runs = started()
+            assert code == 75 and log[-1] == run_matrix.GPU_LOST_LINE, (code, log)
+            assert sorted(r[0] for r in runs) == ["a", "b"], runs
+            assert all(r[1:3] == ["0", "1"] for r in runs), runs
+            assert not any("start table5__gputest/c" in ln or "start table5__gputest/d" in ln for ln in log), log
+            assert any("GPU access lost: table5__gputest/b/seed0 exited 75 on GPU 0" in ln for ln in log), log
+            assert (run_dir["a"] / "metrics.json").exists()
+            assert not any((run_dir[n] / "metrics.json").exists() for n in "bcd")
+            assert not (out / "failures.txt").exists()
+            assert (ctl / "results.csv").read_text().split() == ["a"]
+            assert "1 ok, 0 failed or killed, 1 stopped by the GPU loss, 2 not started" in log[-2], log
+
+            (ctl / "gpu_gone").unlink()                 # a new container: the GPUs are back
+            (run_dir["b"] / "traces.npz").write_text("stale")
+            code, log = matrix(argv + ["--out", str(out)])
+            runs = started()
+            assert code == 0 and log[0] == "3 runs to do, 1 already done", (code, log)
+            assert sorted(r[0] for r in runs) == ["b", "c", "d"] and all(r[3] == "0" for r in runs), runs
+            assert all((run_dir[n] / "metrics.json").exists() for n in "abcd")
+            assert sorted((ctl / "results.csv").read_text().split()) == ["a", "b", "c", "d"]
+            assert not (out / "failures.txt").exists() and log[-1].startswith("finished: 3 ok, 0 failed"), log
+
+            (ctl / "results.csv").unlink()
+            (ctl / "cuda_err").touch()
+            n_probes = len(probes)
+            code, log = matrix(argv + ["--out", str(ctl / "runs2")])
+            runs = started()
+            assert code == 0 and sorted(r[0] for r in runs) == ["a", "b", "c", "d"], (code, log)
+            assert len(probes) == n_probes + 2                      # before the start, and after b's exit 75
+            assert sorted((ctl / "results.csv").read_text().split()) == ["a", "c", "d"]
+            fails = (ctl / "runs2" / "failures.txt").read_text().splitlines()
+            assert len(fails) == 1 and fails[0].startswith("table5__gputest/b/seed0"), fails
+            assert log[-1].startswith("finished: 3 ok, 1 failed or killed"), log
+        finally:
+            run_matrix.run_command, run_matrix.missing_gpus = saved
+            run_matrix.STAGES.pop("table5__gputest", None)
+            run_matrix.TABLE5.discard("table5__gputest")
+
+
+def test_t5_tables_drop_unfinished_runs():
+    """t5_tables.load: one row per (run_dir, formula), the last; the rows of a run whose folder has no metrics.json
+    (cut off after its results rows) are dropped, also when results.csv and the run folders were moved from the
+    server's /runs (found below --runs from the stage on); rows whose folder is nowhere are kept."""
+    from contlogic.t5_tables import load
+    from contlogic.t5_train import T5_COLUMNS
+    with tempfile.TemporaryDirectory() as tmp:
+        runs = Path(tmp)
+        far = "/nonexistent_runs_root/table5_x/BallCircle/BC1/dt_oracle"
+        local = runs / "table5_x" / "BallCircle" / "BC1" / "dt_oracle"
+        for seed, done in ((0, True), (1, False), (2, True), (3, False)):
+            (local / f"seed{seed}").mkdir(parents=True)
+            if done:
+                (local / f"seed{seed}" / "metrics.json").write_text("{}")
+        rows = [(f"{local}/seed0", "0.1"), (f"{local}/seed0", "0.2"),   # redone: the last attempt wrote metrics.json
+                (f"{local}/seed1", "0.3"),                              # cut off after its rows
+                (f"{far}/seed2", "0.4"), (f"{far}/seed3", "0.5"),       # moved from the server
+                ("/elsewhere/BC1/seed4", "0.6")]                        # no folder anywhere
+        with open(runs / "results.csv", "w", newline="") as f:
+            w = csv.DictWriter(f, fieldnames=T5_COLUMNS)
+            w.writeheader()
+            for d, sr in rows:
+                w.writerow({k: "" for k in T5_COLUMNS} | {"tag": "table5_x", "task": "BallCircle", "formula": "BC1",
+                                                          "method": "dt_oracle", "sr": sr, "run_dir": d})
+        got = sorted((r["run_dir"], r["sr"]) for r in load(runs / "results.csv"))
+        assert got == sorted([(f"{local}/seed0", "0.2"), (f"{far}/seed2", "0.4"), ("/elsewhere/BC1/seed4", "0.6")]), got

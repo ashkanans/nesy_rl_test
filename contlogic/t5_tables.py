@@ -38,14 +38,32 @@ ALPHAS = [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9]
 SERIES = {"dt_oracle_ll": "#257de0", "dt": "#f47230", "dt_oracle": "#00b894"}   # validated slots 1-3 (all pairs)
 
 
+def run_finished(r, runs):
+    """True / False: the row's run folder has / lacks metrics.json (t5_train writes it after its results rows); None:
+    no run folder found. The folder is run_dir as written, or, for results moved from the server (run_dir
+    /runs/<stage>/...), the same path below --runs from the stage (the row's tag) on."""
+    d = Path(r["run_dir"])
+    if not d.is_dir() and r.get("tag") and r["tag"] in d.parts:
+        d = Path(runs).joinpath(*d.parts[d.parts.index(r["tag"]):])
+    return (d / "metrics.json").exists() if d.is_dir() else None
+
+
 def load(path):
-    """results.csv rows, deduplicated by (run_dir, formula): a run redone after a crash keeps its last rows."""
+    """results.csv rows, deduplicated by (run_dir, formula): a run redone after a crash keeps its last rows. Rows of a
+    run whose folder has no metrics.json are dropped: the run was cut off after its results rows (docker stop, GPU
+    loss) and the next resume redoes it; its rows would otherwise count twice."""
     with open(path) as f:
         rows = list(csv.DictReader(f))
     keep = {}
     for r in rows:
         keep[(r["run_dir"], r["formula"])] = r
-    return list(keep.values())
+    runs = Path(path).parent
+    finished = {d: run_finished(r, runs) for (d, _), r in keep.items()}
+    dropped = sorted({d for d, ok in finished.items() if ok is False})
+    if dropped:
+        print(f"dropped the rows of {len(dropped)} unfinished runs (no metrics.json; a resume redoes them), e.g. "
+              f"{dropped[0]}")
+    return [r for (d, _), r in keep.items() if finished[d] is not False]
 
 
 def akey(r):

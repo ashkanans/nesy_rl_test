@@ -27,6 +27,7 @@ import json
 import os
 import sys
 import time
+import traceback
 from pathlib import Path
 
 import numpy as np
@@ -96,6 +97,72 @@ def get_parser():
     return p
 
 
+# GPU runs of run_matrix must not fall back to the CPU: a container that lost its GPUs (the nvidia-container-toolkit
+# issue after a host `systemctl daemon-reload`) made every later run train on the CPU, 100x slower, with no error.
+# run_matrix sets CONTLOGIC_REQUIRE_CUDA=1 for every run it gives a GPU; --device cuda requires it too. Such a run that
+# finds no usable GPU, at the start or through a CUDA error later, exits with GPU_LOST_EXIT, which run_matrix reads as
+# "the container lost its GPUs", not as a failed experiment. The default --device auto without the variable is
+# unchanged.
+GPU_LOST_EXIT = os.EX_TEMPFAIL       # 75
+GPU_MISSING_MSG = "GPU not available in this container"
+
+
+def cuda_required(device_arg):
+    """True when the run must use CUDA: --device cuda[:i], or CONTLOGIC_REQUIRE_CUDA=1 with --device auto."""
+    if device_arg.startswith("cuda"):
+        return True
+    return device_arg == "auto" and os.environ.get("CONTLOGIC_REQUIRE_CUDA") == "1"
+
+
+def resolve_device(device_arg):
+    """The torch device of a run; exits with GPU_LOST_EXIT if CUDA is required and not usable."""
+    if not cuda_required(device_arg):
+        return torch.device("cuda" if (device_arg == "auto" and torch.cuda.is_available()) else
+                            ("cpu" if device_arg == "auto" else device_arg))
+    name = "cuda" if device_arg == "auto" else device_arg
+    try:
+        ok = torch.cuda.is_available()
+        if ok:
+            torch.zeros(1, device=name)          # creates the CUDA context: is_available alone can be optimistic
+    except RuntimeError:
+        ok = False
+    if not ok:
+        visible = os.environ.get("CUDA_VISIBLE_DEVICES", "<unset>")
+        print(f"{GPU_MISSING_MSG} (CUDA required, CUDA_VISIBLE_DEVICES={visible}); exit {GPU_LOST_EXIT}",
+              file=sys.stderr, flush=True)
+        raise SystemExit(GPU_LOST_EXIT)
+    return torch.device(name)
+
+
+def gpu_lost_error(e):
+    """A RuntimeError from CUDA, the driver or NVML that can mean the GPU went away. Out-of-memory and device-side
+    asserts are excluded: they are this run's own failures (run_matrix also re-checks that the GPUs are gone before it
+    stops)."""
+    if not isinstance(e, RuntimeError) or isinstance(e, getattr(torch, "OutOfMemoryError", ())):
+        return False
+    msg = str(e)
+    if "out of memory" in msg or "device-side assert" in msg:
+        return False
+    if isinstance(e, getattr(torch, "AcceleratorError", ())):
+        return True
+    return any(s in msg for s in ("CUDA error", "cudaError", "CUDA driver", "NVML", "CUDA-capable device",
+                                  "CUDA initialization", "NVIDIA driver", "CUBLAS_STATUS", "CUDNN_STATUS"))
+
+
+def cli(argv=None):
+    """main() as a command: a CUDA error of a run that requires CUDA becomes exit GPU_LOST_EXIT."""
+    args = get_parser().parse_args(argv)
+    try:
+        main(argv)
+    except RuntimeError as e:
+        if not (cuda_required(args.device) and gpu_lost_error(e)):
+            raise
+        traceback.print_exc()
+        print(f"GPU access lost during the run ({type(e).__name__}: {str(e).splitlines()[0] if str(e) else ''}); "
+              f"exit {GPU_LOST_EXIT}", file=sys.stderr, flush=True)
+        raise SystemExit(GPU_LOST_EXIT) from None
+
+
 def cached(cache_dir, key, build, fit):
     """train.cached with an atomic write (a temporary file, then os.replace): a run stopped while saving (docker stop,
     a crash) leaves no half-written cache file for the next runs of the same dataset and seed to load."""
@@ -158,8 +225,7 @@ def main(argv=None):
     if args.method == "dt_oracle_ll" and not 0.0 <= args.alpha <= 1.0:
         raise SystemExit("--alpha must be in [0, 1] (L = alpha L_phi + (1 - alpha) L_D)")
     t0 = time.time()
-    device = torch.device("cuda" if (args.device == "auto" and torch.cuda.is_available()) else
-                          ("cpu" if args.device == "auto" else args.device))
+    device = resolve_device(args.device)
     torch.set_num_threads(int(os.environ.get("CONTLOGIC_THREADS", "2")))
     # flush float32 denormals to zero (CPU): the soft DFA belief exp(log b) has masses like e^-100 when margins are
     # large, and denormal arithmetic on x86 made a logic step up to 10x slower; values below 1e-38 change nothing here
@@ -357,4 +423,4 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
-    main(sys.argv[1:])
+    cli(sys.argv[1:])

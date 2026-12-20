@@ -11,10 +11,20 @@
 #   ./contlogic/run_table5_server.sh preflight        # nvidia-smi, torch on each GPU, selftest, a tiny run per GPU,
 #                                                     #   and a bench of the matrix's per-GPU load (about 10 minutes)
 #   ./contlogic/run_table5_server.sh launch           # the matrix, both GPUs, in the background (container contlogic_t5)
-#   ./contlogic/run_table5_server.sh status           # progress, failures, last log lines, GPU use (any time)
-#   ./contlogic/run_table5_server.sh stop             # stops the container; finished runs are kept
+#   ./contlogic/run_table5_server.sh status           # progress, failures, last log lines, GPU use, and whether the
+#                                                     #   container still sees its GPUs (any time)
+#   ./contlogic/run_table5_server.sh stop             # stops the container; finished runs are kept; the watchdog
+#                                                     #   does not relaunch until the next launch
 #   ./contlogic/run_table5_server.sh launch           # resume: finished runs are skipped, killed ones are redone
+#   ./contlogic/run_table5_server.sh watchdog         # launch again if the container is gone and the matrix did not
+#                                                     #   end (GPU loss, reboot), unless stopped by hand; for cron:
+#   */15 * * * * cd ~/ashkan/nesy_rl_test && ./contlogic/run_table5_server.sh watchdog >> ~/table5_runs/watchdog.log 2>&1
 #   ALPHA=<fixed alpha> ./contlogic/run_table5_server.sh tables pack   # tables + plots, then a results tarball
+#
+# GPU loss: a container can lose its GPUs while it runs (nvidia-container-toolkit, after a host `systemctl
+# daemon-reload`). Runs then exit 75 instead of training on the CPU; run_matrix starts no new run, lets the running ones
+# finish (they keep their GPU) and exits 75 ("GPU access lost in the container" in matrix.log). `launch` (or the
+# watchdog) starts a new container, which sees the GPUs again, and resumes.
 #
 # Variables (defaults in brackets):
 #   JOBS_PER_GPU ["0:3,1:4"]   concurrent runs per GPU; GPU 0 is shared with another user (2.9 GB in use), so it gets
@@ -69,6 +79,37 @@ run() {
 
 fetch_set() { if [ "$FETCH" = all ]; then echo all; else echo bullet; fi; }
 
+STOP_MARK="$RUNS_DIR/STOPPED"   # written by stop, removed by launch: the watchdog does not relaunch while it exists
+GPU_LOST_TEXT="GPU access lost in the container"   # run_matrix's last log line after a GPU loss
+
+running() { docker ps --format '{{.Names}}' | grep -qx "$NAME"; }
+
+last_log_line() { if [ -f "$RUNS_DIR/matrix.log" ]; then tail -n 1 "$RUNS_DIR/matrix.log"; fi; }
+
+# launch, stop and watchdog take this lock (held until the script exits): a cron watchdog cannot race a manual stop or
+# launch. docker refuses a second container named $NAME in any case.
+lock_control() {
+  mkdir -p "$RUNS_DIR"
+  command -v flock > /dev/null || { echo "flock (util-linux) is needed for launch, stop and watchdog" >&2; exit 1; }
+  exec 9> "$RUNS_DIR/.control.lock"
+  flock -w 600 9 || { echo "another launch, stop or watchdog holds $RUNS_DIR/.control.lock" >&2; exit 1; }
+}
+
+start_matrix() {
+  if running; then echo "$NAME is already running"; return 0; fi
+  local all_gpus
+  all_gpus=$(IFS=,; echo "${gpu_list[*]}")
+  echo "=== launch $(date '+%F %H:%M:%S')" >> "$RUNS_DIR/matrix.log"
+  # one container sees both GPUs; run_matrix gives every run CUDA_VISIBLE_DEVICES of the GPU with free slots.
+  # --init and exec: docker stop's SIGTERM reaches run_matrix; the runs die with the container and are redone on
+  # resume (a run counts as finished only once its metrics.json is written, after its results rows).
+  docker run -d --rm --init --name "$NAME" --gpus "\"device=$all_gpus\"" --user "$(id -u):$(id -g)" -e HOME=/tmp \
+    -e PYTHONPATH=/w -e PYTHONDONTWRITEBYTECODE=1 -e DSRL_DATASET_DIR=/data/dsrl -e CONTLOGIC_THREADS="$THREADS" \
+    -v "$PWD":/w:ro -v "$DATA_DIR":/data/dsrl:ro -v "$RUNS_DIR":/runs -w /w "$IMAGE" \
+    sh -c "exec python -m contlogic.run_matrix --stage $STAGE --out /runs --jobs_per_gpu $container_jpg --seeds ${seed_list[*]} >> /runs/matrix.log 2>&1"
+  echo "started $NAME ($STAGE, seeds ${seed_list[*]}, runs per GPU $JOBS_PER_GPU); log $RUNS_DIR/matrix.log"
+}
+
 steps=("$@")
 if [ ${#steps[@]} -eq 0 ]; then steps=(status); fi
 for step in "${steps[@]}"; do
@@ -118,28 +159,60 @@ for step in "${steps[@]}"; do
         cat "$RUNS_DIR/bench/gpu${g}_copy1.txt"
       done ;;
     launch)
-      if docker ps --format '{{.Names}}' | grep -qx "$NAME"; then echo "$NAME is already running"; exit 0; fi
-      mkdir -p "$RUNS_DIR"
-      all_gpus=$(IFS=,; echo "${gpu_list[*]}")
-      # one container sees both GPUs; run_matrix gives every run CUDA_VISIBLE_DEVICES of the GPU with free slots.
-      # --init and exec: docker stop's SIGTERM reaches run_matrix; the runs die with the container and are redone on
-      # resume (a run counts as finished only once its metrics.json is written, after its results rows).
-      docker run -d --rm --init --name "$NAME" --gpus "\"device=$all_gpus\"" --user "$(id -u):$(id -g)" -e HOME=/tmp \
-        -e PYTHONPATH=/w -e PYTHONDONTWRITEBYTECODE=1 -e DSRL_DATASET_DIR=/data/dsrl -e CONTLOGIC_THREADS="$THREADS" \
-        -v "$PWD":/w:ro -v "$DATA_DIR":/data/dsrl:ro -v "$RUNS_DIR":/runs -w /w "$IMAGE" \
-        sh -c "exec python -m contlogic.run_matrix --stage $STAGE --out /runs --jobs_per_gpu $container_jpg --seeds ${seed_list[*]} >> /runs/matrix.log 2>&1"
-      echo "started $NAME ($STAGE, seeds ${seed_list[*]}, runs per GPU $JOBS_PER_GPU); log $RUNS_DIR/matrix.log" ;;
+      lock_control
+      rm -f "$STOP_MARK"
+      start_matrix ;;
+    watchdog)
+      # cron: relaunch after a GPU loss or a reboot; not after stop (until the next launch) or a normal end
+      lock_control
+      last=$(last_log_line)
+      if [ -f "$STOP_MARK" ]; then
+        echo "stopped by hand ($(cat "$STOP_MARK")): not relaunching until the next launch"
+      elif running; then
+        echo "$NAME is running"
+      elif [[ $last == finished:* ]]; then
+        echo "the matrix ended (\"$last\"): not relaunching; see status and failures.txt"
+      else
+        todo_n=$(run none ro python -m contlogic.run_matrix --stage "$STAGE" --out /runs --seeds "${seed_list[@]}" \
+          --dry_run | awk 'NR == 1 {print $1}')
+        if [ "$todo_n" = 0 ]; then
+          echo "every run is finished: not relaunching"
+        else
+          echo "$NAME is not running and $todo_n runs are left (last log line: \"$last\"): relaunching"
+          start_matrix
+        fi
+      fi ;;
     status)
       total=$(run none ro python -m contlogic.run_matrix --stage "$STAGE" --out /tmp/none --seeds "${seed_list[@]}" \
         --dry_run | awk 'NR == 1 {print $1}')
-      done_n=$(find "$RUNS_DIR/$STAGE" -name metrics.json 2> /dev/null | wc -l)
+      done_n=$(find "$RUNS_DIR/$STAGE" -name metrics.json 2> /dev/null | wc -l || true)   # no stage folder yet: 0
       echo "$done_n of $total runs finished ($STAGE, seeds ${seed_list[*]})"
       if [ -f "$RUNS_DIR/failures.txt" ]; then echo "failures logged: $(wc -l < "$RUNS_DIR/failures.txt") (see $RUNS_DIR/failures.txt)"; fi
-      docker ps --filter "name=$NAME" --format '{{.Names}}: {{.Status}}'
+      if [ -f "$STOP_MARK" ]; then echo "stopped by hand ($(cat "$STOP_MARK")): the watchdog waits for the next launch"; fi
+      last=$(last_log_line)
+      if running; then
+        docker ps --filter "name=$NAME" --format '{{.Names}}: {{.Status}}'
+        # the container's own view: after the nvidia-container-toolkit loss, nvidia-smi in it fails ("Failed to
+        # initialize NVML: Unknown Error") while the host still sees the GPUs
+        if gpu_view=$(docker exec "$NAME" nvidia-smi -L 2>&1) && \
+           [ "$(grep -c '^GPU ' <<< "$gpu_view")" -ge "${#gpu_list[@]}" ]; then
+          echo "the container sees its ${#gpu_list[@]} GPUs"
+        else
+          echo "!!! WARNING: container lost GPU access: it will stop after the running jobs finish; then run launch"
+          echo "!!! (docker exec $NAME nvidia-smi -L: $(head -n 2 <<< "$gpu_view"))"
+        fi
+      elif [[ $last == *"$GPU_LOST_TEXT"* ]]; then
+        echo "!!! $NAME stopped because the container lost GPU access; run launch to resume (finished runs are kept)"
+      else
+        echo "$NAME is not running"
+      fi
       if [ -f "$RUNS_DIR/matrix.log" ]; then tail -n 5 "$RUNS_DIR/matrix.log"; fi
       nvidia-smi --query-gpu=index,utilization.gpu,memory.used,memory.total --format=csv 2> /dev/null || true ;;
     stop)
-      if docker stop "$NAME" > /dev/null 2>&1; then echo "stopped $NAME"; else echo "$NAME was not running"; fi ;;
+      lock_control
+      echo "$(date '+%F %H:%M:%S') by $(id -un)" > "$STOP_MARK"
+      if docker stop "$NAME" > /dev/null 2>&1; then echo "stopped $NAME"; else echo "$NAME was not running"; fi
+      echo "the watchdog will not relaunch it until the next launch" ;;
     tables)
       if [ -z "${ALPHA:-}" ]; then echo "set ALPHA (the fixed alpha of the main table)" >&2; exit 2; fi
       run none ro python -m contlogic.t5_tables --runs /runs --alpha "$ALPHA" ;;
